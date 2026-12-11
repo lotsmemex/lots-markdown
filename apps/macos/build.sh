@@ -1,9 +1,48 @@
 #!/bin/sh
 # Builds build/Lots Markdown.app (Apple Silicon, release) on core/'s UniFFI binding.
-# Usage: ./build.sh
+# Optional signing & notarization (defaults to ad-hoc open-source build when unset):
+#   LM_SIGN_IDENTITY="Developer ID Application: ..." ./build.sh
+#   LM_SIGN_IDENTITY="..." LM_NOTARY_PROFILE="<keychain-profile>" ./build.sh
+# Usage: ./build.sh [--sign-identity ID] [--notary-profile PROFILE]
 set -eu
 cd "$(dirname "$0")"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+
+sign_identity="${LM_SIGN_IDENTITY:-}"
+notary_profile="${LM_NOTARY_PROFILE:-}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --sign-identity)
+      [ $# -ge 2 ] || { printf 'error: --sign-identity requires a value\n' >&2; exit 2; }
+      sign_identity="$2"
+      shift 2
+      ;;
+    --sign-identity=*)
+      sign_identity="${1#*=}"
+      shift
+      ;;
+    --notary-profile)
+      [ $# -ge 2 ] || { printf 'error: --notary-profile requires a value\n' >&2; exit 2; }
+      notary_profile="$2"
+      shift 2
+      ;;
+    --notary-profile=*)
+      notary_profile="${1#*=}"
+      shift
+      ;;
+    *)
+      printf 'error: unknown argument: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$notary_profile" ] && { [ -z "$sign_identity" ] || [ "$sign_identity" = "-" ]; }; then
+  printf 'error: LM_NOTARY_PROFILE / --notary-profile requires a Developer ID signing identity\n' >&2
+  exit 2
+fi
+
 CORE=../../core
 cargo build --release --locked --features bindings --manifest-path "$CORE/Cargo.toml"
 BINDINGS=build/bindings
@@ -40,5 +79,14 @@ xcrun swiftc -O -target arm64-apple-macos14 \
   "$CORE/target/release/liblots_markdown_core.a" \
   -framework AppKit -framework WebKit \
   -o "$APP/Contents/MacOS/LotsMarkdown"
-codesign --force --sign - "$APP"
+if [ -n "$sign_identity" ] && [ "$sign_identity" != "-" ]; then
+  /usr/bin/codesign --force --options runtime --timestamp --sign "$sign_identity" "$APP"
+  /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
+else
+  /usr/bin/codesign --force --sign - "$APP"
+fi
+
+if [ -n "$notary_profile" ]; then
+  ./notarize.sh --notary-profile "$notary_profile" "$APP"
+fi
 echo "built $APP"

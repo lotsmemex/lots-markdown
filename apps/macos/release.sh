@@ -1,16 +1,52 @@
 #!/bin/bash
 # bump VERSION       Update Info.plist; review and commit it before preparing.
-# prepare NOTES      Build committed HEAD, sign the ZIP, and write build/releases/vVERSION/.
+# prepare NOTES      Build committed HEAD, sign/notarize (when configured), Ed25519-sign the ZIP,
+#                    package the DMG, and write build/releases/vVERSION/.
 # publish VERSION    After approval, publish the already prepared assets to GitHub Releases.
 # Requires OpenSSL 3 and jq; publish also requires gh. Never commit the signing key.
-# LM_RELEASE_KEY_FILE overrides the key for local prepare tests only.
+# Optional Apple signing & notarization (ad-hoc local build when unset):
+#   LM_SIGN_IDENTITY / --sign-identity ID
+#   LM_NOTARY_PROFILE / --notary-profile PROFILE
+# LM_RELEASE_KEY_FILE overrides the Ed25519 key for local prepare tests only.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 app_dir=$PWD
 repo=lotsmemex/lots-markdown
 plist=/usr/libexec/PlistBuddy
 production_key="$HOME/Library/Application Support/Lots Markdown/Release Signing/ed25519.pem"
+
+sign_identity="${LM_SIGN_IDENTITY:-}"
+notary_profile="${LM_NOTARY_PROFILE:-}"
+positional=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --sign-identity)
+            [[ $# -ge 2 ]] || { printf '%s\n' '--sign-identity requires a value.' >&2; exit 2; }
+            sign_identity="$2"
+            shift 2
+            ;;
+        --sign-identity=*)
+            sign_identity="${1#*=}"
+            shift
+            ;;
+        --notary-profile)
+            [[ $# -ge 2 ]] || { printf '%s\n' '--notary-profile requires a value.' >&2; exit 2; }
+            notary_profile="$2"
+            shift 2
+            ;;
+        --notary-profile=*)
+            notary_profile="${1#*=}"
+            shift
+            ;;
+        *)
+            positional+=("$1")
+            shift
+            ;;
+    esac
+done
+set -- "${positional[@]+"${positional[@]}"}"
 command=${1:-}
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -41,7 +77,10 @@ if [[ $command == bump && $# == 2 ]]; then
     exit 0
 fi
 
-[[ $# == 2 && ( $command == prepare || $command == publish ) ]] || die 'Usage: release.sh bump VERSION | prepare NOTES | publish VERSION'
+[[ $# == 2 && ( $command == prepare || $command == publish ) ]] || die 'Usage: release.sh [--sign-identity ID] [--notary-profile PROFILE] bump VERSION | prepare NOTES | publish VERSION'
+if [[ -n $notary_profile && ( -z $sign_identity || $sign_identity == - ) ]]; then
+    die 'LM_NOTARY_PROFILE / --notary-profile requires a Developer ID signing identity.'
+fi
 export LC_ALL=C
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -61,6 +100,7 @@ build=$(current_build "$scratch/Info.plist")
 valid_version "$version" && [[ $build =~ ^[1-9][0-9]{0,8}$ && $build -gt 1 ]] || die 'Commit a new release version and build first.'
 tag="v$version"
 zip_name="LotsMarkdown-$version.zip"
+dmg_name="LotsMarkdown-$version.dmg"
 url="https://github.com/$repo/releases/download/$tag/$zip_name"
 output="$app_dir/build/releases/$tag"
 
@@ -70,15 +110,17 @@ if [[ $command == prepare ]]; then
     git -C "$root" archive "$commit" apps/macos core themes | tar -xf - -C "$scratch/source"
     cd "$scratch/source/apps/macos"
     "$plist" -c "Add LMUpdatePublicKey string $public_key" Info.plist
-    ./build.sh
+    LM_SIGN_IDENTITY="$sign_identity" LM_NOTARY_PROFILE="$notary_profile" ./build.sh
     app='build/Lots Markdown.app'
-    /usr/bin/codesign --verify --deep --strict "$app"
+    /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
     ditto -c -k --norsrc --keepParent "$app" "$scratch/assets/$zip_name"
     openssl pkeyutl -sign -rawin -inkey "$key" -in "$scratch/assets/$zip_name" -out "$scratch/signature"
     sha=$(shasum -a 256 "$scratch/assets/$zip_name" | cut -d ' ' -f 1)
     jq -n --arg version "$version" --argjson build "$build" --arg url "$url" --arg sha256 "$sha" \
         --arg signature "$(openssl base64 -A -in "$scratch/signature")" --arg notes "$2" \
         '{version:$version, build:$build, url:$url, sha256:$sha256, signature:$signature, notes:$notes}' > "$scratch/assets/update.json"
+    LM_SIGN_IDENTITY="$sign_identity" LM_NOTARY_PROFILE="$notary_profile" \
+        ./package-dmg.sh --no-build --out "$scratch/assets/$dmg_name"
     printf '%s\n' "$commit" > "$scratch/assets/source-commit"
     mv "$scratch/assets" "$output"
     printf 'Prepared %s (build %s) at %s; nothing published.\n' "$tag" "$build" "$output"
@@ -103,7 +145,21 @@ info="$app/Contents/Info.plist"
 [[ $(current_version "$info") == "$version" && $(current_build "$info") == "$build" && \
    $("$plist" -c 'Print CFBundleIdentifier' "$info") == com.lotsmemex.markdown && \
    $("$plist" -c 'Print LMUpdatePublicKey' "$info") == "$public_key" ]] || die 'App metadata does not match the release.'
-/usr/bin/codesign --verify --deep --strict "$app"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
+if /usr/bin/codesign -dvv "$app" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+    /usr/sbin/spctl -a -t exec -vv "$app"
+    xcrun stapler validate "$app"
+fi
+release_assets=("$zip" "$manifest")
+dmg="$output/$dmg_name"
+if [[ -f $dmg ]]; then
+    if /usr/bin/codesign -dvv "$dmg" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+        /usr/bin/codesign --verify --verbose=2 "$dmg"
+        xcrun stapler validate "$dmg"
+        /usr/sbin/spctl -a -t open --context context:primary-signature -vv "$dmg"
+    fi
+    release_assets+=("$dmg")
+fi
 
 latest=$(gh release list -R "$repo" --exclude-drafts --exclude-pre-releases --json isLatest,tagName --jq '.[] | select(.isLatest) | .tagName')
 if [[ -n $latest ]]; then
@@ -119,5 +175,5 @@ if [[ -n $latest ]]; then
     openssl pkeyutl -verify -rawin -pubin -inkey "$scratch/public.pem" \
         -in "$scratch/$latest_zip" -sigfile "$scratch/signature" || die 'The previous release was signed by a different key.'
 fi
-gh release create "$tag" "$zip" "$manifest" -R "$repo" --target "$commit" --latest \
+gh release create "$tag" "${release_assets[@]}" -R "$repo" --target "$commit" --latest \
     --title "Lots Markdown $version" --notes="$(jq -r .notes "$manifest")"
