@@ -30,6 +30,7 @@ final class Updater {
     private(set) var state = State.idle { didSet { bubbles.values.forEach { $0.value?.update(state) } } }
     private var bubbles: [ObjectIdentifier: WeakBubble] = [:]
     private var checking = false
+    private var validatedFeed: (etag: String, info: UpdateInfo)?
     /// Seconds between automatic checks; doubles after each failure, up to an hour.
     private var interval: TimeInterval = 180
     private var lastCheck = Date.distantPast
@@ -60,12 +61,25 @@ final class Updater {
         guard !checking, state == .idle || isAvailable || report else { return }
         checking = true
         lastCheck = Date()
-        var request = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 20)
+        var request = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        URLSession.shared.dataTask(with: request) { data, _, error in
-            let info = data.flatMap { try? JSONDecoder().decode(UpdateInfo.self, from: $0) }
+        let cached = validatedFeed
+        request.setValue(cached?.etag, forHTTPHeaderField: "If-None-Match")
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            let http = response as? HTTPURLResponse
+            let info: UpdateInfo?
+            if error == nil, http?.statusCode == 304 {
+                info = cached?.info
+            } else if error == nil, http?.statusCode == 200 || response?.url?.isFileURL == true {
+                info = data.flatMap { try? JSONDecoder().decode(UpdateInfo.self, from: $0) }
+            } else {
+                info = nil
+            }
             DispatchQueue.main.async {
                 self.checking = false
+                if let info, let http, http.statusCode == 200 {
+                    self.validatedFeed = http.value(forHTTPHeaderField: "ETag").map { ($0, info) }
+                }
                 self.interval = info == nil ? min(self.interval * 2, 3600) : 180
                 if let info, info.build > self.currentBuild {
                     if case .available = self.state { self.state = .available(info) }
