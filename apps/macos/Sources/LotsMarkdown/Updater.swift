@@ -38,9 +38,49 @@ final class Updater {
         .flatMap { Data(base64Encoded: $0) }.flatMap { try? Curve25519.Signing.PublicKey(rawRepresentation: $0) }
     /// The verified new app bundle, swapped in when the app quits.
     private var staged: URL?
+    private var stagedInfo: UpdateInfo?
+    private var notesPanel: NSPanel?
 
     func start() {
+        if env["LM_UPDATED_BUILD"] == String(currentBuild), let notes = env["LM_UPDATE_NOTES"] {
+            let panel = UpdateNotesPanel(build: currentBuild, notes: notes)
+            panel.center()
+            notesPanel = panel
+            panel.orderFront(nil)
+        }
         guard publicKey != nil else { return }
+        startChecking()
+    }
+
+    final class UpdateNotesPanel: NSPanel {
+        init(build: Int, notes: String) {
+            super.init(contentRect: NSRect(x: 0, y: 0, width: 360, height: 188),
+                                styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+            titleVisibility = .hidden
+            titlebarAppearsTransparent = true
+            isMovableByWindowBackground = true
+            isReleasedWhenClosed = false
+            let title = NSTextField(labelWithString: "已更新到 build \(build)")
+            title.font = .boldSystemFont(ofSize: 16)
+            title.frame = NSRect(x: 20, y: 146, width: 280, height: 24)
+            let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭")!, target: self, action: #selector(NSWindow.close))
+            close.isBordered = false
+            close.frame = NSRect(x: 318, y: 142, width: 32, height: 32)
+            close.keyEquivalent = "\u{1b}"
+            let scroll = NSTextView.scrollableTextView()
+            scroll.frame = NSRect(x: 16, y: 16, width: 328, height: 118)
+            let text = scroll.documentView as! NSTextView
+            text.isEditable = false
+            text.drawsBackground = false
+            scroll.drawsBackground = false
+            text.font = .systemFont(ofSize: 14)
+            text.string = notes
+            for view in [title, close, scroll] { contentView?.addSubview(view) }
+        }
+        required init?(coder: NSCoder) { fatalError() }
+    }
+
+    private func startChecking() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.check() }
         Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             guard let self, NSApp.isActive, Date().timeIntervalSince(self.lastCheck) >= self.interval else { return }
@@ -58,7 +98,9 @@ final class Updater {
             if report { NSAlert(error: UpdateError(errorDescription: "这个版本没有内置更新公钥，不能自动更新。")).runModal() }
             return
         }
-        guard !checking, state == .idle || isAvailable || report else { return }
+        guard !checking, state != .downloading, state != .ready else { return }
+        if case .failed = state, !report { return }
+        if report { state = .downloading }
         checking = true
         lastCheck = Date()
         var request = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
@@ -82,10 +124,10 @@ final class Updater {
                 }
                 self.interval = info == nil ? min(self.interval * 2, 3600) : 180
                 if let info, info.build > self.currentBuild {
-                    if case .available = self.state { self.state = .available(info) }
-                    else if self.state == .idle { self.state = .available(info) }
-                    if report { self.install() }
+                    if report { self.install(info) }
+                    else if self.state == .idle || self.isAvailable { self.state = .available(info) }
                 } else if report {
+                    self.state = info == nil ? .failed(error?.localizedDescription ?? "更新信息无法读取。") : .idle
                     let alert = NSAlert()
                     let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
                     alert.messageText = info == nil ? "检查更新失败" : "已经是最新版本"
@@ -117,7 +159,8 @@ final class Updater {
 
     private func bubbleClicked() {
         switch state {
-        case .available, .failed: install()
+        case .available(let info): install(info)
+        case .failed: check(report: true)
         case .ready: NSApp.terminate(nil)
         default: break
         }
@@ -125,13 +168,7 @@ final class Updater {
 
     // MARK: Installing
 
-    private func install() {
-        let info: UpdateInfo
-        switch state {
-        case .available(let i): info = i
-        case .failed: check(report: false); return // re-reads the feed; the bubble returns as "available"
-        default: return
-        }
+    private func install(_ info: UpdateInfo) {
         let target = Bundle.main.bundleURL
         if target.path.contains("/AppTranslocation/") || !FileManager.default.isWritableFile(atPath: target.deletingLastPathComponent().path) {
             state = .failed("请先把 Lots Markdown 拖进「应用程序」文件夹，再从那里打开")
@@ -150,6 +187,7 @@ final class Updater {
                 switch result {
                 case .success(let app):
                     self.staged = app
+                    self.stagedInfo = info
                     self.state = .ready
                     NSApp.terminate(nil) // asks about unsaved files; a cancel leaves the bubble at "重启以完成更新"
                 case .failure(let error):
@@ -198,19 +236,21 @@ final class Updater {
     func applicationWillTerminate(reopen: [URL]) {
         // Relaunch in the background when the user was working in another app.
         let open = NSApp.isActive ? "open" : "open -g"
-        guard let staged else { return }
+        guard let staged, let stagedInfo else { return }
+        let notes = String((stagedInfo.notes ?? "Lots Markdown \(stagedInfo.version)").prefix(4000)).replacingOccurrences(of: "\0", with: "")
         let target = Bundle.main.bundleURL.path
         let script = """
         while kill -0 \(getpid()) 2>/dev/null; do sleep 0.1; done
         T="$1"; N="$2"; OLD="$T.old-$$"
         mv "$T" "$OLD" && if mv "$N" "$T"; then rm -rf "$OLD"; else mv "$OLD" "$T"; fi
         xattr -dr com.apple.quarantine "$T" 2>/dev/null
-        shift 2
-        if [ $# -gt 0 ]; then \(open) -a "$T" "$@"; else \(open) "$T"; fi
+        NOTES="$3"; shift 3
+        set -- --env "LM_UPDATED_BUILD=\(stagedInfo.build)" --env "LM_UPDATE_NOTES=$NOTES" "$@"
+        if [ $# -gt 4 ]; then \(open) -a "$T" "$@"; else \(open) "$@" "$T"; fi
         """
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", script, "lm-update", target, staged.path] + reopen.map(\.path)
+        process.arguments = ["-c", script, "lm-update", target, staged.path, notes] + reopen.map(\.path)
         try? process.run()
     }
 }
@@ -277,23 +317,50 @@ final class UpdateBubble: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func updateLayer() { layer?.backgroundColor = Self.background.cgColor }
+    override func updateLayer() {
+        layer?.backgroundColor = (pressed ? Self.hsl(43, 95, 52) : Self.background).cgColor
+    }
     override var wantsUpdateLayer: Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
-    override func accessibilityPerformPress() -> Bool { onClick?(); return true }
+    private var enabled = false
+    private var pressed = false
+    private let sound = NSSound(named: "Pop")
+    override func resetCursorRects() { if enabled { addCursorRect(bounds, cursor: .pointingHand) } }
+    override func accessibilityPerformPress() -> Bool {
+        guard enabled, !isHidden else { return false }
+        press(false)
+        if UserDefaults.standard.object(forKey: "com.apple.sound.uiaudio.enabled") as? Bool != false {
+            sound?.volume = 0.22
+            sound?.play()
+        }
+        onClick?()
+        return true
+    }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    /// The whole pill is one button: clicks on the text land here too.
     override func hitTest(_ point: NSPoint) -> NSView? { !isHidden && frame.contains(point) ? self : nil }
-    override func mouseDown(with event: NSEvent) {}
+    private func press(_ down: Bool) {
+        pressed = down
+        needsDisplay = true
+        guard let layer, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        layer.removeAnimation(forKey: "rise")
+        let motion = CAKeyframeAnimation(keyPath: "transform.translation.y")
+        motion.values = down ? [0, -2] : [-2, 0.6, 0]
+        motion.duration = down ? 0.045 : 0.18
+        motion.fillMode = .forwards
+        motion.isRemovedOnCompletion = !down
+        layer.add(motion, forKey: "press")
+    }
+    override func mouseDown(with event: NSEvent) { if enabled { press(true) } }
     override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+        guard pressed else { return }
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { _ = accessibilityPerformPress() }
+        else { press(false) }
     }
 
     func update(_ state: Updater.State) {
         let (lead, action): (String, String?) = switch state {
         case .idle: ("", nil)
-        case .available: ("有新版本 · ", "点击更新")
-        case .downloading: ("正在下载新版本…", nil)
+        case .available(let info): ("build \(info.build) · ", "点击更新")
+        case .downloading: ("正在更新…", nil)
         case .failed: ("更新失败 · ", "点击重试")
         case .ready: ("新版本已就绪 · ", "重启完成更新")
         }
@@ -312,7 +379,10 @@ final class UpdateBubble: NSView {
         trace("update bubble: \(text.string)")
         setAccessibilityLabel(text.string)
         let show = state != .idle
-        if show && isHidden { rise() }
+        enabled = action != nil
+        if pressed { press(false) }
+        setAccessibilityEnabled(enabled)
+        if show && isHidden && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { rise() }
         isHidden = !show
         window?.invalidateCursorRects(for: self)
     }
